@@ -52,9 +52,10 @@ class NfsWebviewWidget(Widget):
             target=GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
             colorfmt="rgba",
         )
-        self.fbo = Fbo(size=(800, 800))
+        fbo_kwargs = {"size": (800, 800)}
         if platform == "android":
-            self.fbo.shader.fs = OES_FRAGMENT_SHADER
+            fbo_kwargs["fs"] = OES_FRAGMENT_SHADER
+        self.fbo = Fbo(**fbo_kwargs)
 
         self.canvas.add(self.fbo)
 
