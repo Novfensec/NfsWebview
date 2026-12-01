@@ -20,6 +20,7 @@ if platform == "android":
         NativeWebView,
         NewTabCallback,
         PageInfoCallback,
+        PermissionCallback,
         ProgressCallback,
         PythonActivity,
     )
@@ -40,19 +41,28 @@ class NfsWebviewWidget(Widget):
         self.register_event_type("on_url_changed")
         self.register_event_type("on_icon_changed")
         self.register_event_type("on_new_tab_request")
+        self.register_event_type("on_permission_request")
+        self.register_event_type("on_permission_result")
+        self.register_event_type("on_permission_request_canceled")
         super().__init__(**kwargs)
         self.home_url = url
         self.url = url
         self.native_webview = None
         self._gl_attached = False
+        self._active_touches = {}
+
+        init_w = max(1, int(round(self.width)))
+        init_h = max(1, int(round(self.height)))
+        self._native_width = init_w
+        self._native_height = init_h
 
         self.oes_texture = Texture(
-            width=800,
-            height=800,
+            width=init_w,
+            height=init_h,
             target=GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
             colorfmt="rgba",
         )
-        fbo_kwargs = {"size": (800, 800)}
+        fbo_kwargs = {"size": (init_w, init_h)}
         if platform == "android":
             fbo_kwargs["fs"] = OES_FRAGMENT_SHADER
         self.fbo = Fbo(**fbo_kwargs)
@@ -80,7 +90,9 @@ class NfsWebviewWidget(Widget):
     @run_on_ui_thread
     def create_java_webview(self):
         context = PythonActivity.mActivity
-        self.native_webview = NativeWebView(context, int(self.width), int(self.height))
+        self.native_webview = NativeWebView(
+            context, self._native_width, self._native_height
+        )
         self._java_frame_listener = FrameReadyCallback(self.update_gl_surface)
         self.native_webview.setOnFrameReadyListener(self._java_frame_listener)
         self._java_progress_listener = ProgressCallback(self._dispatch_progress)
@@ -107,6 +119,14 @@ class NfsWebviewWidget(Widget):
         self.native_webview.setOnPageInfoListener(self._java_page_info_listener)
         self._java_new_tab_listener = NewTabCallback(self._dispatch_new_tab)
         self.native_webview.setOnNewTabRequestedListener(self._java_new_tab_listener)
+        self._java_permission_listener = PermissionCallback(
+            self._dispatch_permission_request,
+            self._dispatch_permission_result,
+            self._dispatch_permission_request_canceled,
+        )
+        self.native_webview.setOnPermissionRequestedListener(
+            self._java_permission_listener
+        )
         self.native_webview.loadUrl(self.url)
 
     def update_gl_surface(self, dt=None):
@@ -126,22 +146,27 @@ class NfsWebviewWidget(Widget):
             self.canvas.ask_update()
 
     def on_size(self, instance, value):
-        w, h = int(value[0]), int(value[1])
-        if w == 0 or h == 0:
+        w, h = int(round(value[0])), int(round(value[1]))
+        if w <= 0 or h <= 0:
             return
 
-        if platform == "android":
-            self.fbo.size = (w, h)
-            if hasattr(self, "fbo_rect"):
-                self.fbo_rect.size = (w, h)
+        self._native_width = w
+        self._native_height = h
+        self.fbo.size = (w, h)
+        if hasattr(self, "fbo_rect"):
+            self.fbo_rect.size = (w, h)
 
-            if hasattr(self, "widget_rect"):
-                self.widget_rect.size = value
+        if hasattr(self, "widget_rect"):
+            self.widget_rect.size = value
+            if self.fbo.texture is not None:
+                self.widget_rect.texture = self.fbo.texture
 
-            Clock.schedule_once(self._rebind_texture, 0)
+        self.oes_binder.ask_update()
+        self.fbo.ask_update()
+        self.canvas.ask_update()
 
-            if self.native_webview:
-                self.resize_native_view(w, h)
+        if platform == "android" and self.native_webview:
+            self.resize_native_view(w, h)
 
     def _rebind_texture(self, dt):
         if hasattr(self, "widget_rect") and self.fbo.texture is not None:
@@ -151,40 +176,79 @@ class NfsWebviewWidget(Widget):
         if hasattr(self, "widget_rect"):
             self.widget_rect.pos = value
 
+    def _to_native_coords(self, touch):
+        w = self.width if self.width > 0 else 1.0
+        h = self.height if self.height > 0 else 1.0
+        nx = (touch.x - self.x) * (self._native_width / w)
+        ny = (self.height - (touch.y - self.y)) * (self._native_height / h)
+        nx = max(0.0, min(float(self._native_width), float(nx)))
+        ny = max(0.0, min(float(self._native_height), float(ny)))
+        return nx, ny
+
     def on_touch_down(self, touch):
         if not self.collide_point(*touch.pos):
             return super().on_touch_down(touch)
+
+        if getattr(touch, "is_mouse_scrolling", False):
+            if platform == "android" and self.native_webview:
+                nx, ny = self._to_native_coords(touch)
+                hscroll, vscroll = 0.0, 0.0
+                if touch.button == "scrollup":
+                    vscroll = 1.0
+                elif touch.button == "scrolldown":
+                    vscroll = -1.0
+                elif touch.button == "scrollleft":
+                    hscroll = -1.0
+                elif touch.button == "scrollright":
+                    hscroll = 1.0
+                if hscroll != 0.0 or vscroll != 0.0:
+                    self.native_webview.injectScrollEvent(nx, ny, hscroll, vscroll)
+            return True
+
         touch.grab(self)
-        if platform == "android":
-            self.dispatch_native_touch(
-                MotionEvent.ACTION_DOWN,
-                touch.x - self.x,
-                self.height - (touch.y - self.y),
-            )
+        nx, ny = self._to_native_coords(touch)
+        self._active_touches[touch.uid] = (nx, ny)
+        if platform == "android" and self.native_webview:
+            self.native_webview.injectTouchDown(int(touch.uid), nx, ny)
         return True
 
     def on_touch_move(self, touch):
         if touch.grab_current is self:
-            if platform == "android":
-                self.dispatch_native_touch(
-                    MotionEvent.ACTION_MOVE,
-                    touch.x - self.x,
-                    self.height - (touch.y - self.y),
-                )
+            nx, ny = self._to_native_coords(touch)
+            prev = self._active_touches.get(touch.uid)
+            if prev is not None and prev[0] == nx and prev[1] == ny:
+                return True
+            self._active_touches[touch.uid] = (nx, ny)
+            if platform == "android" and self.native_webview:
+                self.native_webview.injectTouchMove(int(touch.uid), nx, ny)
             return True
         return super().on_touch_move(touch)
 
     def on_touch_up(self, touch):
         if touch.grab_current is self:
             touch.ungrab(self)
-            if platform == "android":
-                self.dispatch_native_touch(
-                    MotionEvent.ACTION_UP,
-                    touch.x - self.x,
-                    self.height - (touch.y - self.y),
-                )
+            nx, ny = self._to_native_coords(touch)
+            self._active_touches.pop(touch.uid, None)
+            if platform == "android" and self.native_webview:
+                self.native_webview.injectTouchUp(int(touch.uid), nx, ny)
             return True
+        if touch.uid in self._active_touches:
+            nx, ny = self._to_native_coords(touch)
+            self._active_touches.pop(touch.uid, None)
+            if platform == "android" and self.native_webview:
+                self.native_webview.injectTouchCancel(int(touch.uid), nx, ny)
         return super().on_touch_up(touch)
+
+    def on_touch_cancel(self, touch):
+        if touch.grab_current is self:
+            touch.ungrab(self)
+        if touch.uid in self._active_touches:
+            nx, ny = self._to_native_coords(touch)
+            self._active_touches.pop(touch.uid, None)
+            if platform == "android" and self.native_webview:
+                self.native_webview.injectTouchCancel(int(touch.uid), nx, ny)
+            return True
+        return False
 
     @run_on_ui_thread
     def resize_native_view(self, w, h):
@@ -318,3 +382,56 @@ class NfsWebviewWidget(Widget):
 
     def on_new_tab_request(self, url):
         pass
+
+    def _dispatch_permission_request(self, request_id, origin, resources):
+        self.dispatch("on_permission_request", request_id, origin, resources)
+
+    def _dispatch_permission_result(
+        self, request_id, origin, granted_resources, denied_resources
+    ):
+        self.dispatch(
+            "on_permission_result",
+            request_id,
+            origin,
+            granted_resources,
+            denied_resources,
+        )
+
+    def _dispatch_permission_request_canceled(self, request_id):
+        self.dispatch("on_permission_request_canceled", request_id)
+
+    def on_permission_request(self, request_id, origin, resources):
+        if not self.get_property_observers("on_permission_request"):
+            self.deny_permission(request_id)
+
+    def on_permission_result(
+        self, request_id, origin, granted_resources, denied_resources
+    ):
+        pass
+
+    def on_permission_request_canceled(self, request_id):
+        pass
+
+    def grant_permission(self, request_id, resources=None, retain=False):
+        if resources is not None and not isinstance(resources, str):
+            resource_list = [str(r) for r in resources if r]
+            if not resource_list:
+                self.deny_permission(request_id, retain=retain)
+                return
+            resources_csv = ",".join(resource_list)
+        elif isinstance(resources, str):
+            if not resources.strip():
+                self.deny_permission(request_id, retain=retain)
+                return
+            resources_csv = resources
+        else:
+            resources_csv = ""
+
+        if self.native_webview and platform == "android":
+            self.native_webview.grantPermission(
+                int(request_id), resources_csv, bool(retain)
+            )
+
+    def deny_permission(self, request_id, retain=False):
+        if self.native_webview and platform == "android":
+            self.native_webview.denyPermission(int(request_id), bool(retain))

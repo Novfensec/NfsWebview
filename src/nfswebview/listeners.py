@@ -16,10 +16,11 @@ class FrameReadyCallback(PythonJavaClass):
     def __init__(self, callback):
         super().__init__()
         self.callback = callback
+        self._trigger = Clock.create_trigger(self.callback, -1)
 
     @java_method("()V")
     def onFrameReady(self):
-        Clock.schedule_once(self.callback, 0)
+        self._trigger()
 
 
 class ProgressCallback(PythonJavaClass):
@@ -136,3 +137,51 @@ class NewTabCallback(PythonJavaClass):
     @java_method("(Ljava/lang/String;)V")
     def onNewTabRequested(self, url):
         Clock.schedule_once(lambda dt: self.callback(url), 0)
+
+
+class PermissionCallback(PythonJavaClass):
+    __javainterfaces__ = [
+        "com/novfensec/embeddedwebview/NfsWebview$OnPermissionRequestedListener"
+    ]
+    __javacontext__ = "app"
+
+    def __init__(self, request_callback, result_callback=None, cancel_callback=None):
+        super().__init__()
+        self.request_callback = request_callback
+        self.result_callback = result_callback
+        self.cancel_callback = cancel_callback
+
+    @java_method("(ILjava/lang/String;Ljava/lang/String;)V")
+    def onPermissionRequested(self, request_id, origin, resources):
+        resource_list = [r for r in resources.split(",") if r] if resources else []
+        Clock.schedule_once(
+            lambda dt: self.request_callback(request_id, origin or "", resource_list),
+            0,
+        )
+
+    @java_method("(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V")
+    def onPermissionResult(
+        self, request_id, origin, granted_resources, denied_resources
+    ):
+        if self.result_callback is not None:
+            granted = (
+                [r for r in granted_resources.split(",") if r]
+                if granted_resources
+                else []
+            )
+            denied = (
+                [r for r in denied_resources.split(",") if r]
+                if denied_resources
+                else []
+            )
+            Clock.schedule_once(
+                lambda dt: self.result_callback(
+                    request_id, origin or "", granted, denied
+                ),
+                0,
+            )
+
+    @java_method("(I)V")
+    def onPermissionRequestCanceled(self, request_id):
+        if self.cancel_callback is not None:
+            Clock.schedule_once(lambda dt: self.cancel_callback(request_id), 0)

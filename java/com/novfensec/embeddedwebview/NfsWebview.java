@@ -1,11 +1,16 @@
 package com.novfensec.embeddedwebview;
 
+import android.Manifest;
 import android.annotation.SuppressLint;
+import android.annotation.TargetApi;
 import android.app.Activity;
+import android.app.Fragment;
+import android.app.FragmentManager;
 import android.app.Presentation;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.graphics.SurfaceTexture;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
@@ -16,6 +21,7 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.util.Log;
 
+import android.view.InputDevice;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -25,6 +31,7 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
+import android.webkit.GeolocationPermissions;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.SslErrorHandler;
@@ -51,6 +58,15 @@ import android.webkit.URLUtil;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import android.graphics.Bitmap;
 
 public class NfsWebview {
@@ -77,23 +93,63 @@ public class NfsWebview {
     private int originalOrientation;
     private int originalSystemUiVisibility;
 
+    private static class PendingWebPermission {
+        final int requestId;
+        final String origin;
+        final PermissionRequest permissionRequest;
+        final GeolocationPermissions.Callback geoCallback;
+        final String[] requestedRawResources;
+        boolean inFlight = false;
+        boolean canceled = false;
+
+        PendingWebPermission(int requestId, String origin, PermissionRequest permissionRequest) {
+            this.requestId = requestId;
+            this.origin = origin;
+            this.permissionRequest = permissionRequest;
+            this.geoCallback = null;
+            this.requestedRawResources = permissionRequest.getResources();
+        }
+
+        PendingWebPermission(int requestId, String origin, GeolocationPermissions.Callback geoCallback) {
+            this.requestId = requestId;
+            this.origin = origin;
+            this.permissionRequest = null;
+            this.geoCallback = geoCallback;
+            this.requestedRawResources = null;
+        }
+
+        boolean isGeolocation() {
+            return geoCallback != null;
+        }
+    }
+
+    private final AtomicInteger nextPermissionRequestId = new AtomicInteger(1);
+    private final Object pendingPermissionsLock = new Object();
+    private final Map<Integer, PendingWebPermission> pendingWebPermissions = new HashMap<>();
+    private final Map<PermissionRequest, Integer> permissionRequestIndex = new HashMap<>();
+    private final List<Integer> activeGeolocationRequestIds = new ArrayList<>();
+
     public NfsWebview(final Context context, final int width, final int height) {
-        this.width = width;
-        this.height = height;
+        this.width = Math.max(1, width);
+        this.height = Math.max(1, height);
         this.mainActivity = (Activity) context;
 
         surfaceTexture = new SurfaceTexture(0);
         surfaceTexture.detachFromGLContext();
-        surfaceTexture.setDefaultBufferSize(width, height);
+        surfaceTexture.setDefaultBufferSize(this.width, this.height);
         surface = new Surface(surfaceTexture);
 
         surfaceTexture.setOnFrameAvailableListener(new SurfaceTexture.OnFrameAvailableListener() {
             @Override
             public void onFrameAvailable(SurfaceTexture st) {
+                boolean shouldNotify = false;
                 synchronized (NfsWebview.this) {
-                    isUpdated = true;
+                    if (!isUpdated) {
+                        isUpdated = true;
+                        shouldNotify = true;
+                    }
                 }
-                if (frameReadyListener != null) {
+                if (shouldNotify && frameReadyListener != null) {
                     frameReadyListener.onFrameReady();
                 }
             }
@@ -103,7 +159,7 @@ public class NfsWebview {
         this.densityDpi = context.getResources().getDisplayMetrics().densityDpi;
 
         virtualDisplay = displayManager.createVirtualDisplay("NfsWebViewDisplay",
-                width, height, this.densityDpi, surface, DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY);
+                this.width, this.height, this.densityDpi, surface, DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY);
 
         Activity activity = (Activity) context;
         presentation = new Presentation(activity, virtualDisplay.getDisplay()) {
@@ -113,7 +169,10 @@ public class NfsWebview {
                 webView = new WebView(getContext());
                 configureWebView();
                 webView.setBackgroundColor(0xFFFFFFFF);
-                setContentView(webView, new FrameLayout.LayoutParams(width, height));
+                setContentView(webView, new FrameLayout.LayoutParams(NfsWebview.this.width, NfsWebview.this.height));
+                if (getWindow() != null) {
+                    getWindow().setLayout(NfsWebview.this.width, NfsWebview.this.height);
+                }
             }
         };
 
@@ -151,6 +210,7 @@ public class NfsWebview {
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
+        settings.setGeolocationEnabled(true);
         settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setAllowFileAccess(true);
         settings.setAllowContentAccess(true);
@@ -340,47 +400,294 @@ public class NfsWebview {
         boolean updated = false;
         synchronized (this) {
             if (isUpdated) {
-                surfaceTexture.updateTexImage();
                 isUpdated = false;
                 updated = true;
             }
         }
+        if (updated) {
+            surfaceTexture.updateTexImage();
+        }
         return updated;
     }
 
+    private static class TouchPointer {
+        final int externalId;
+        final int androidPointerId;
+        float x;
+        float y;
+
+        TouchPointer(int externalId, int androidPointerId, float x, float y) {
+            this.externalId = externalId;
+            this.androidPointerId = androidPointerId;
+            this.x = x;
+            this.y = y;
+        }
+    }
+
+    private static final int TOUCH_PHASE_DOWN = 0;
+    private static final int TOUCH_PHASE_MOVE = 1;
+    private static final int TOUCH_PHASE_UP = 2;
+    private static final int TOUCH_PHASE_CANCEL = 3;
+
+    private final List<TouchPointer> activePointers = new ArrayList<>();
+    private final Set<Integer> usedPointerSlots = new HashSet<>();
+    private long currentTouchDownTime = 0L;
+
+    private int allocatePointerSlot() {
+        for (int slot = 0; slot < 32; slot++) {
+            if (!usedPointerSlots.contains(slot)) {
+                usedPointerSlots.add(slot);
+                return slot;
+            }
+        }
+        return activePointers.size();
+    }
+
+    private int findPointerIndex(int externalId) {
+        for (int i = 0; i < activePointers.size(); i++) {
+            if (activePointers.get(i).externalId == externalId) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private void dispatchMultiPointerEvent(int action, long downTime, long eventTime) {
+        int count = activePointers.size();
+        if (count == 0 || webView == null) {
+            return;
+        }
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[count];
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[count];
+        for (int i = 0; i < count; i++) {
+            TouchPointer pointer = activePointers.get(i);
+            MotionEvent.PointerProperties p = new MotionEvent.PointerProperties();
+            p.id = pointer.androidPointerId;
+            p.toolType = MotionEvent.TOOL_TYPE_FINGER;
+            props[i] = p;
+
+            MotionEvent.PointerCoords c = new MotionEvent.PointerCoords();
+            c.x = pointer.x;
+            c.y = pointer.y;
+            c.pressure = 1.0f;
+            c.size = 1.0f;
+            coords[i] = c;
+        }
+
+        MotionEvent event = MotionEvent.obtain(
+                downTime,
+                eventTime,
+                action,
+                count,
+                props,
+                coords,
+                0,
+                0,
+                1.0f,
+                1.0f,
+                0,
+                0,
+                InputDevice.SOURCE_TOUCHSCREEN,
+                0);
+        webView.dispatchTouchEvent(event);
+        event.recycle();
+    }
+
+    private void queuePointerEvent(final int phase, final int pointerId, final float x, final float y) {
+        if (webView == null) {
+            return;
+        }
+        final long capturedEventTime = SystemClock.uptimeMillis();
+        webView.post(new Runnable() {
+            @Override
+            public void run() {
+                if (webView == null) {
+                    return;
+                }
+                if (phase == TOUCH_PHASE_DOWN) {
+                    int existingIdx = findPointerIndex(pointerId);
+                    if (existingIdx >= 0) {
+                        TouchPointer existing = activePointers.get(existingIdx);
+                        existing.x = x;
+                        existing.y = y;
+                        long eventTime = Math.max(capturedEventTime, currentTouchDownTime);
+                        dispatchMultiPointerEvent(MotionEvent.ACTION_MOVE, currentTouchDownTime, eventTime);
+                        return;
+                    }
+                    boolean isFirst = activePointers.isEmpty();
+                    if (isFirst) {
+                        currentTouchDownTime = capturedEventTime;
+                        if (!webView.hasFocus()) {
+                            webView.requestFocus();
+                        }
+                    }
+                    int slot = allocatePointerSlot();
+                    activePointers.add(new TouchPointer(pointerId, slot, x, y));
+                    int action = isFirst
+                            ? MotionEvent.ACTION_DOWN
+                            : (MotionEvent.ACTION_POINTER_DOWN
+                                    | ((activePointers.size() - 1) << MotionEvent.ACTION_POINTER_INDEX_SHIFT));
+                    long eventTime = Math.max(capturedEventTime, currentTouchDownTime);
+                    dispatchMultiPointerEvent(action, currentTouchDownTime, eventTime);
+                } else if (phase == TOUCH_PHASE_MOVE) {
+                    int idx = findPointerIndex(pointerId);
+                    if (idx < 0) {
+                        return;
+                    }
+                    TouchPointer pointer = activePointers.get(idx);
+                    pointer.x = x;
+                    pointer.y = y;
+                    long eventTime = Math.max(capturedEventTime, currentTouchDownTime);
+                    dispatchMultiPointerEvent(MotionEvent.ACTION_MOVE, currentTouchDownTime, eventTime);
+                } else if (phase == TOUCH_PHASE_UP) {
+                    int idx = findPointerIndex(pointerId);
+                    if (idx < 0) {
+                        return;
+                    }
+                    TouchPointer pointer = activePointers.get(idx);
+                    pointer.x = x;
+                    pointer.y = y;
+                    long eventTime = Math.max(capturedEventTime, currentTouchDownTime);
+                    if (activePointers.size() == 1) {
+                        dispatchMultiPointerEvent(MotionEvent.ACTION_UP, currentTouchDownTime, eventTime);
+                        activePointers.clear();
+                        usedPointerSlots.clear();
+                    } else {
+                        int action = MotionEvent.ACTION_POINTER_UP
+                                | (idx << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+                        dispatchMultiPointerEvent(action, currentTouchDownTime, eventTime);
+                        activePointers.remove(idx);
+                        usedPointerSlots.remove(pointer.androidPointerId);
+                    }
+                } else if (phase == TOUCH_PHASE_CANCEL) {
+                    if (activePointers.isEmpty()) {
+                        return;
+                    }
+                    int idx = findPointerIndex(pointerId);
+                    if (idx >= 0) {
+                        activePointers.get(idx).x = x;
+                        activePointers.get(idx).y = y;
+                    }
+                    long eventTime = Math.max(capturedEventTime, currentTouchDownTime);
+                    dispatchMultiPointerEvent(MotionEvent.ACTION_CANCEL, currentTouchDownTime, eventTime);
+                    activePointers.clear();
+                    usedPointerSlots.clear();
+                }
+            }
+        });
+    }
+
+    public void injectTouchDown(int pointerId, float x, float y) {
+        queuePointerEvent(TOUCH_PHASE_DOWN, pointerId, x, y);
+    }
+
+    public void injectTouchMove(int pointerId, float x, float y) {
+        queuePointerEvent(TOUCH_PHASE_MOVE, pointerId, x, y);
+    }
+
+    public void injectTouchUp(int pointerId, float x, float y) {
+        queuePointerEvent(TOUCH_PHASE_UP, pointerId, x, y);
+    }
+
+    public void injectTouchCancel(int pointerId, float x, float y) {
+        queuePointerEvent(TOUCH_PHASE_CANCEL, pointerId, x, y);
+    }
+
     public void injectTouchEvent(int action, float x, float y) {
+        if (action == MotionEvent.ACTION_DOWN) {
+            injectTouchDown(0, x, y);
+        } else if (action == MotionEvent.ACTION_MOVE) {
+            injectTouchMove(0, x, y);
+        } else if (action == MotionEvent.ACTION_UP) {
+            injectTouchUp(0, x, y);
+        } else if (action == MotionEvent.ACTION_CANCEL) {
+            injectTouchCancel(0, x, y);
+        }
+    }
+
+    public void injectScrollEvent(final float x, final float y, final float hScroll, final float vScroll) {
+        if (webView == null) {
+            return;
+        }
+        final long eventTime = SystemClock.uptimeMillis();
+        webView.post(new Runnable() {
+            @Override
+            public void run() {
+                if (webView == null) {
+                    return;
+                }
+                MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[1];
+                props[0] = new MotionEvent.PointerProperties();
+                props[0].id = 0;
+                props[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
+
+                MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[1];
+                coords[0] = new MotionEvent.PointerCoords();
+                coords[0].x = x;
+                coords[0].y = y;
+                coords[0].setAxisValue(MotionEvent.AXIS_HSCROLL, hScroll);
+                coords[0].setAxisValue(MotionEvent.AXIS_VSCROLL, vScroll);
+
+                MotionEvent event = MotionEvent.obtain(
+                        eventTime,
+                        eventTime,
+                        MotionEvent.ACTION_SCROLL,
+                        1,
+                        props,
+                        coords,
+                        0,
+                        0,
+                        1.0f,
+                        1.0f,
+                        0,
+                        0,
+                        InputDevice.SOURCE_CLASS_POINTER,
+                        0);
+                webView.dispatchGenericMotionEvent(event);
+                event.recycle();
+            }
+        });
+    }
+
+    public void scrollBy(int x, int y) {
         if (webView != null) {
             webView.post(new Runnable() {
                 @Override
                 public void run() {
-                    if (action == MotionEvent.ACTION_DOWN) {
-                        webView.requestFocus();
+                    if (webView != null) {
+                        webView.scrollBy(x, y);
                     }
-                    long time = SystemClock.uptimeMillis();
-                    MotionEvent event = MotionEvent.obtain(time, time, action, x, y, 0);
-                    webView.dispatchTouchEvent(event);
-                    event.recycle();
                 }
             });
         }
     }
 
-    public void scrollBy(int x, int y) {
-        if (webView != null)
-            webView.scrollBy(x, y);
-    }
-
-    public void resize(int width, int height) {
+    public void resize(final int width, final int height) {
+        if (width <= 0 || height <= 0) {
+            return;
+        }
         this.width = width;
         this.height = height;
         surfaceTexture.setDefaultBufferSize(width, height);
-        if (virtualDisplay != null)
+        if (virtualDisplay != null) {
             virtualDisplay.resize(width, height, this.densityDpi);
-        if (webView != null)
-            webView.setLayoutParams(new FrameLayout.LayoutParams(width, height));
+        }
+        mainActivity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (presentation != null && presentation.getWindow() != null) {
+                    presentation.getWindow().setLayout(width, height);
+                }
+                if (webView != null) {
+                    webView.setLayoutParams(new FrameLayout.LayoutParams(width, height));
+                    webView.requestLayout();
+                }
+            }
+        });
     }
 
     public void destroy() {
+        clearPendingPermissions();
         if (presentation != null)
             presentation.dismiss();
         if (virtualDisplay != null)
@@ -686,8 +993,85 @@ public class NfsWebview {
 
         @Override
         public void onPermissionRequest(final PermissionRequest request) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                request.grant(request.getResources());
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP || request == null) {
+                return;
+            }
+            if (permissionListener == null) {
+                request.deny();
+                return;
+            }
+            final int requestId = nextPermissionRequestId.getAndIncrement();
+            final String origin = request.getOrigin() != null ? request.getOrigin().toString() : "";
+            final PendingWebPermission pending = new PendingWebPermission(requestId, origin, request);
+            final String serializedResources = serializePermissionResources(pending.requestedRawResources);
+
+            synchronized (pendingPermissionsLock) {
+                pendingWebPermissions.put(requestId, pending);
+                permissionRequestIndex.put(request, requestId);
+            }
+
+            permissionListener.onPermissionRequested(requestId, origin, serializedResources);
+        }
+
+        @Override
+        public void onPermissionRequestCanceled(final PermissionRequest request) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP || request == null) {
+                return;
+            }
+            Integer requestId;
+            synchronized (pendingPermissionsLock) {
+                requestId = permissionRequestIndex.remove(request);
+                if (requestId != null) {
+                    PendingWebPermission pending = pendingWebPermissions.remove(requestId);
+                    if (pending != null) {
+                        pending.canceled = true;
+                    }
+                }
+            }
+            if (requestId != null && permissionListener != null) {
+                permissionListener.onPermissionRequestCanceled(requestId);
+            }
+        }
+
+        @Override
+        public void onGeolocationPermissionsShowPrompt(final String origin,
+                final GeolocationPermissions.Callback callback) {
+            if (callback == null) {
+                return;
+            }
+            final String safeOrigin = origin != null ? origin : "";
+            if (permissionListener == null) {
+                callback.invoke(safeOrigin, false, false);
+                return;
+            }
+            final int requestId = nextPermissionRequestId.getAndIncrement();
+            final PendingWebPermission pending = new PendingWebPermission(requestId, safeOrigin, callback);
+
+            synchronized (pendingPermissionsLock) {
+                pendingWebPermissions.put(requestId, pending);
+                activeGeolocationRequestIds.add(requestId);
+            }
+
+            permissionListener.onPermissionRequested(requestId, safeOrigin, "geolocation");
+        }
+
+        @Override
+        public void onGeolocationPermissionsHidePrompt() {
+            List<Integer> canceledIds;
+            synchronized (pendingPermissionsLock) {
+                canceledIds = new ArrayList<>(activeGeolocationRequestIds);
+                activeGeolocationRequestIds.clear();
+                for (Integer id : canceledIds) {
+                    PendingWebPermission pending = pendingWebPermissions.remove(id);
+                    if (pending != null) {
+                        pending.canceled = true;
+                    }
+                }
+            }
+            if (permissionListener != null) {
+                for (Integer id : canceledIds) {
+                    permissionListener.onPermissionRequestCanceled(id);
+                }
             }
         }
 
@@ -1046,6 +1430,464 @@ public class NfsWebview {
 
     public void setOnNewTabRequestedListener(OnNewTabRequestedListener listener) {
         this.newTabListener = listener;
+    }
+
+    public interface OnPermissionRequestedListener {
+        void onPermissionRequested(int requestId, String origin, String resources);
+
+        void onPermissionResult(int requestId, String origin, String grantedResources, String deniedResources);
+
+        void onPermissionRequestCanceled(int requestId);
+    }
+
+    private OnPermissionRequestedListener permissionListener;
+
+    public void setOnPermissionRequestedListener(OnPermissionRequestedListener listener) {
+        this.permissionListener = listener;
+    }
+
+    public void grantPermission(final int requestId, final String resourcesCsv, final boolean retain) {
+        final PendingWebPermission pending;
+        synchronized (pendingPermissionsLock) {
+            pending = pendingWebPermissions.get(requestId);
+            if (pending == null || pending.canceled || pending.inFlight) {
+                return;
+            }
+            pending.inFlight = true;
+        }
+
+        if (pending.isGeolocation()) {
+            if (!isGeolocationAllowed(resourcesCsv)) {
+                finalizeGeolocationPermission(pending, false, retain);
+                return;
+            }
+            if (hasAnyGeolocationOsPermission()) {
+                finalizeGeolocationPermission(pending, true, retain);
+                return;
+            }
+            requestAndroidPermissions(
+                    new String[] { Manifest.permission.ACCESS_FINE_LOCATION,
+                            Manifest.permission.ACCESS_COARSE_LOCATION },
+                    new OsPermissionCallback() {
+                        @Override
+                        public void onResult() {
+                            finalizeGeolocationPermission(pending, hasAnyGeolocationOsPermission(), retain);
+                        }
+                    });
+            return;
+        }
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
+            removePendingPermission(pending);
+            return;
+        }
+
+        final String[] browserAllowedRaw = resolveGrantedResources(pending.requestedRawResources, resourcesCsv);
+        if (browserAllowedRaw.length == 0) {
+            finalizePermissionRequest(pending, new String[0]);
+            return;
+        }
+
+        final String[] missingOsPermissions = collectMissingOsPermissions(browserAllowedRaw);
+        if (missingOsPermissions.length == 0) {
+            finalizePermissionRequest(pending, browserAllowedRaw);
+            return;
+        }
+
+        requestAndroidPermissions(missingOsPermissions, new OsPermissionCallback() {
+            @Override
+            public void onResult() {
+                finalizePermissionRequest(pending, browserAllowedRaw);
+            }
+        });
+    }
+
+    public void denyPermission(final int requestId, final boolean retain) {
+        final PendingWebPermission pending;
+        synchronized (pendingPermissionsLock) {
+            pending = pendingWebPermissions.get(requestId);
+            if (pending == null || pending.canceled || pending.inFlight) {
+                return;
+            }
+            pending.inFlight = true;
+        }
+
+        if (pending.isGeolocation()) {
+            finalizeGeolocationPermission(pending, false, retain);
+        } else {
+            finalizePermissionRequest(pending, new String[0]);
+        }
+    }
+
+    private void removePendingPermission(PendingWebPermission pending) {
+        synchronized (pendingPermissionsLock) {
+            pendingWebPermissions.remove(pending.requestId);
+            if (pending.permissionRequest != null) {
+                permissionRequestIndex.remove(pending.permissionRequest);
+            }
+            if (pending.isGeolocation()) {
+                activeGeolocationRequestIds.remove(Integer.valueOf(pending.requestId));
+            }
+        }
+    }
+
+    private void finalizeGeolocationPermission(final PendingWebPermission pending, final boolean allow,
+            final boolean retain) {
+        synchronized (pendingPermissionsLock) {
+            if (pending.canceled) {
+                return;
+            }
+            pendingWebPermissions.remove(pending.requestId);
+            activeGeolocationRequestIds.remove(Integer.valueOf(pending.requestId));
+        }
+
+        runOnWebViewThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    pending.geoCallback.invoke(pending.origin, allow, retain);
+                } catch (Exception e) {
+                    Log.e(TAG, "Failed to handle geolocation permission: " + e.getMessage());
+                }
+            }
+        });
+
+        if (permissionListener != null) {
+            permissionListener.onPermissionResult(
+                    pending.requestId,
+                    pending.origin,
+                    allow ? "geolocation" : "",
+                    allow ? "" : "geolocation");
+        }
+    }
+
+    private void finalizePermissionRequest(final PendingWebPermission pending, final String[] browserAllowedRaw) {
+        synchronized (pendingPermissionsLock) {
+            if (pending.canceled) {
+                return;
+            }
+            pendingWebPermissions.remove(pending.requestId);
+            if (pending.permissionRequest != null) {
+                permissionRequestIndex.remove(pending.permissionRequest);
+            }
+        }
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP || pending.permissionRequest == null) {
+            return;
+        }
+
+        Set<String> browserAllowedSet = new HashSet<>();
+        for (String raw : browserAllowedRaw) {
+            browserAllowedSet.add(raw);
+        }
+
+        List<String> grantedList = new ArrayList<>();
+        List<String> deniedList = new ArrayList<>();
+        if (pending.requestedRawResources != null) {
+            for (String raw : pending.requestedRawResources) {
+                if (browserAllowedSet.contains(raw) && hasOsPermissionForRawResource(raw)) {
+                    grantedList.add(raw);
+                } else {
+                    deniedList.add(raw);
+                }
+            }
+        }
+
+        final String[] toGrant = grantedList.toArray(new String[0]);
+        final String[] toDeny = deniedList.toArray(new String[0]);
+
+        runOnWebViewThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (toGrant.length > 0) {
+                        pending.permissionRequest.grant(toGrant);
+                    } else {
+                        pending.permissionRequest.deny();
+                    }
+                } catch (Exception e) {
+                    Log.e(TAG, "Failed to handle permission request: " + e.getMessage());
+                }
+            }
+        });
+
+        if (permissionListener != null) {
+            permissionListener.onPermissionResult(
+                    pending.requestId,
+                    pending.origin,
+                    serializePermissionResources(toGrant),
+                    serializePermissionResources(toDeny));
+        }
+    }
+
+    private boolean hasAndroidPermission(String permission) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || mainActivity == null) {
+            return true;
+        }
+        return mainActivity.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean hasAnyGeolocationOsPermission() {
+        return hasAndroidPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                || hasAndroidPermission(Manifest.permission.ACCESS_COARSE_LOCATION);
+    }
+
+    private String getRequiredOsPermissionForRawResource(String rawResource) {
+        if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(rawResource)) {
+            return Manifest.permission.CAMERA;
+        }
+        if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(rawResource)) {
+            return Manifest.permission.RECORD_AUDIO;
+        }
+        return null;
+    }
+
+    private boolean hasOsPermissionForRawResource(String rawResource) {
+        String osPermission = getRequiredOsPermissionForRawResource(rawResource);
+        return osPermission == null || hasAndroidPermission(osPermission);
+    }
+
+    private String[] collectMissingOsPermissions(String[] rawResources) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || rawResources == null) {
+            return new String[0];
+        }
+        List<String> missing = new ArrayList<>();
+        for (String raw : rawResources) {
+            String osPerm = getRequiredOsPermissionForRawResource(raw);
+            if (osPerm != null && !hasAndroidPermission(osPerm) && !missing.contains(osPerm)) {
+                missing.add(osPerm);
+            }
+        }
+        return missing.toArray(new String[0]);
+    }
+
+    private interface OsPermissionCallback {
+        void onResult();
+    }
+
+    private static final int OS_PERMISSION_CODE_MIN = 10000;
+    private static final int OS_PERMISSION_CODE_MAX = 60000;
+    private static final AtomicInteger nextOsPermissionCode = new AtomicInteger(OS_PERMISSION_CODE_MIN);
+    private static final Map<Integer, OsPermissionCallback> pendingOsPermissionCallbacks = new ConcurrentHashMap<>();
+
+    private static int allocateOsPermissionCode() {
+        while (true) {
+            int current = nextOsPermissionCode.get();
+            int next = current >= OS_PERMISSION_CODE_MAX ? OS_PERMISSION_CODE_MIN : current + 1;
+            if (nextOsPermissionCode.compareAndSet(current, next)) {
+                return current;
+            }
+        }
+    }
+
+    private void requestAndroidPermissions(final String[] permissions, final OsPermissionCallback callback) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || mainActivity == null
+                || permissions == null || permissions.length == 0) {
+            callback.onResult();
+            return;
+        }
+
+        final int osRequestCode = allocateOsPermissionCode();
+        pendingOsPermissionCallbacks.put(osRequestCode, callback);
+
+        mainActivity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    FragmentManager fm = mainActivity.getFragmentManager();
+                    PermissionFragment fragment = PermissionFragment.newInstance(osRequestCode, permissions);
+                    fm.beginTransaction()
+                            .add(fragment, "NfsPerm_" + osRequestCode)
+                            .commitAllowingStateLoss();
+                } catch (Exception e) {
+                    Log.e(TAG, "Failed to launch OS permission prompt: " + e.getMessage());
+                    OsPermissionCallback cb = pendingOsPermissionCallbacks.remove(osRequestCode);
+                    if (cb != null) {
+                        cb.onResult();
+                    }
+                }
+            }
+        });
+    }
+
+    @SuppressWarnings("deprecation")
+    @TargetApi(Build.VERSION_CODES.M)
+    public static class PermissionFragment extends Fragment {
+        private static final String ARG_REQUEST_CODE = "request_code";
+        private static final String ARG_PERMISSIONS = "permissions";
+
+        public PermissionFragment() {
+        }
+
+        static PermissionFragment newInstance(int requestCode, String[] permissions) {
+            PermissionFragment fragment = new PermissionFragment();
+            Bundle args = new Bundle();
+            args.putInt(ARG_REQUEST_CODE, requestCode);
+            args.putStringArray(ARG_PERMISSIONS, permissions);
+            fragment.setArguments(args);
+            return fragment;
+        }
+
+        @Override
+        public void onCreate(Bundle savedInstanceState) {
+            super.onCreate(savedInstanceState);
+            if (savedInstanceState == null && getArguments() != null) {
+                int requestCode = getArguments().getInt(ARG_REQUEST_CODE, -1);
+                String[] permissions = getArguments().getStringArray(ARG_PERMISSIONS);
+                if (requestCode != -1 && permissions != null && permissions.length > 0) {
+                    requestPermissions(permissions, requestCode);
+                } else {
+                    dismissSelf();
+                }
+            }
+        }
+
+        @Override
+        public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+            super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+            dismissSelf();
+            OsPermissionCallback cb = pendingOsPermissionCallbacks.remove(requestCode);
+            if (cb != null) {
+                cb.onResult();
+            }
+        }
+
+        private void dismissSelf() {
+            try {
+                FragmentManager fm = getFragmentManager();
+                if (fm != null) {
+                    fm.beginTransaction().remove(this).commitAllowingStateLoss();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void clearPendingPermissions() {
+        List<PendingWebPermission> toDeny;
+        synchronized (pendingPermissionsLock) {
+            toDeny = new ArrayList<>(pendingWebPermissions.values());
+            for (PendingWebPermission pending : toDeny) {
+                pending.canceled = true;
+            }
+            pendingWebPermissions.clear();
+            permissionRequestIndex.clear();
+            activeGeolocationRequestIds.clear();
+        }
+        for (PendingWebPermission pending : toDeny) {
+            if (pending.isGeolocation()) {
+                try {
+                    pending.geoCallback.invoke(pending.origin, false, false);
+                } catch (Exception ignored) {
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && pending.permissionRequest != null) {
+                try {
+                    pending.permissionRequest.deny();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private void runOnWebViewThread(Runnable action) {
+        if (webView != null) {
+            webView.post(action);
+        } else if (mainActivity != null) {
+            mainActivity.runOnUiThread(action);
+        }
+    }
+
+    private static String normalizePermissionResource(String rawResource) {
+        if (rawResource == null) {
+            return "";
+        }
+        if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(rawResource)) {
+            return "camera";
+        }
+        if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(rawResource)) {
+            return "microphone";
+        }
+        if (PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID.equals(rawResource)) {
+            return "protected_media";
+        }
+        if (PermissionRequest.RESOURCE_MIDI_SYSEX.equals(rawResource)) {
+            return "midi";
+        }
+        return rawResource;
+    }
+
+    private static String serializePermissionResources(String[] rawResources) {
+        if (rawResources == null || rawResources.length == 0) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String rawResource : rawResources) {
+            String normalized = normalizePermissionResource(rawResource);
+            if (normalized.isEmpty()) {
+                continue;
+            }
+            if (sb.length() > 0) {
+                sb.append(",");
+            }
+            sb.append(normalized);
+        }
+        return sb.toString();
+    }
+
+    private static String toRawPermissionResource(String token) {
+        if (token == null) {
+            return "";
+        }
+        String trimmed = token.trim();
+        String lower = trimmed.toLowerCase(Locale.US);
+        if ("camera".equals(lower) || "video_capture".equals(lower)) {
+            return PermissionRequest.RESOURCE_VIDEO_CAPTURE;
+        }
+        if ("microphone".equals(lower) || "mic".equals(lower) || "audio_capture".equals(lower)) {
+            return PermissionRequest.RESOURCE_AUDIO_CAPTURE;
+        }
+        if ("protected_media".equals(lower) || "protected_media_id".equals(lower)) {
+            return PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID;
+        }
+        if ("midi".equals(lower) || "midi_sysex".equals(lower)) {
+            return PermissionRequest.RESOURCE_MIDI_SYSEX;
+        }
+        return trimmed;
+    }
+
+    private static String[] resolveGrantedResources(String[] requestedResources, String resourcesCsv) {
+        if (requestedResources == null) {
+            return new String[0];
+        }
+        if (resourcesCsv == null || resourcesCsv.trim().isEmpty()) {
+            return requestedResources;
+        }
+        Set<String> wanted = new HashSet<>();
+        for (String part : resourcesCsv.split(",")) {
+            String raw = toRawPermissionResource(part);
+            if (!raw.isEmpty()) {
+                wanted.add(raw);
+            }
+        }
+        List<String> granted = new ArrayList<>();
+        for (String req : requestedResources) {
+            if (wanted.contains(req)) {
+                granted.add(req);
+            }
+        }
+        return granted.toArray(new String[0]);
+    }
+
+    private static boolean isGeolocationAllowed(String resourcesCsv) {
+        if (resourcesCsv == null || resourcesCsv.trim().isEmpty()) {
+            return true;
+        }
+        for (String part : resourcesCsv.split(",")) {
+            if ("geolocation".equalsIgnoreCase(part.trim())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static final int MAX_CACHED_ICONS = 50;
