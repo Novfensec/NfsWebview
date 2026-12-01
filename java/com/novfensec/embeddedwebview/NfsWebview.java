@@ -170,9 +170,6 @@ public class NfsWebview {
                 configureWebView();
                 webView.setBackgroundColor(0xFFFFFFFF);
                 setContentView(webView, new FrameLayout.LayoutParams(NfsWebview.this.width, NfsWebview.this.height));
-                if (getWindow() != null) {
-                    getWindow().setLayout(NfsWebview.this.width, NfsWebview.this.height);
-                }
             }
         };
 
@@ -233,6 +230,8 @@ public class NfsWebview {
             cookieManager.setAcceptThirdPartyCookies(webView, true);
         }
 
+        webView.setFocusable(true);
+        webView.setFocusableInTouchMode(true);
         webView.setWebViewClient(new NfsWebViewClient());
         webView.setWebChromeClient(new NfsWebChromeClient());
         webView.setDownloadListener(new NfsDownloadListener());
@@ -432,6 +431,7 @@ public class NfsWebview {
     private final List<TouchPointer> activePointers = new ArrayList<>();
     private final Set<Integer> usedPointerSlots = new HashSet<>();
     private long currentTouchDownTime = 0L;
+    private long lastTouchEventTime = 0L;
 
     private int allocatePointerSlot() {
         for (int slot = 0; slot < 32; slot++) {
@@ -457,38 +457,44 @@ public class NfsWebview {
         if (count == 0 || webView == null) {
             return;
         }
-        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[count];
-        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[count];
-        for (int i = 0; i < count; i++) {
-            TouchPointer pointer = activePointers.get(i);
-            MotionEvent.PointerProperties p = new MotionEvent.PointerProperties();
-            p.id = pointer.androidPointerId;
-            p.toolType = MotionEvent.TOOL_TYPE_FINGER;
-            props[i] = p;
+        MotionEvent event;
+        if (count == 1) {
+            TouchPointer pointer = activePointers.get(0);
+            event = MotionEvent.obtain(downTime, eventTime, action, pointer.x, pointer.y, 0);
+        } else {
+            MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[count];
+            MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[count];
+            for (int i = 0; i < count; i++) {
+                TouchPointer pointer = activePointers.get(i);
+                MotionEvent.PointerProperties p = new MotionEvent.PointerProperties();
+                p.id = pointer.androidPointerId;
+                p.toolType = MotionEvent.TOOL_TYPE_FINGER;
+                props[i] = p;
 
-            MotionEvent.PointerCoords c = new MotionEvent.PointerCoords();
-            c.x = pointer.x;
-            c.y = pointer.y;
-            c.pressure = 1.0f;
-            c.size = 1.0f;
-            coords[i] = c;
+                MotionEvent.PointerCoords c = new MotionEvent.PointerCoords();
+                c.x = pointer.x;
+                c.y = pointer.y;
+                c.pressure = 1.0f;
+                c.size = 1.0f;
+                coords[i] = c;
+            }
+
+            event = MotionEvent.obtain(
+                    downTime,
+                    eventTime,
+                    action,
+                    count,
+                    props,
+                    coords,
+                    0,
+                    0,
+                    1.0f,
+                    1.0f,
+                    0,
+                    0,
+                    InputDevice.SOURCE_TOUCHSCREEN,
+                    0);
         }
-
-        MotionEvent event = MotionEvent.obtain(
-                downTime,
-                eventTime,
-                action,
-                count,
-                props,
-                coords,
-                0,
-                0,
-                1.0f,
-                1.0f,
-                0,
-                0,
-                InputDevice.SOURCE_TOUCHSCREEN,
-                0);
         webView.dispatchTouchEvent(event);
         event.recycle();
     }
@@ -510,16 +516,16 @@ public class NfsWebview {
                         TouchPointer existing = activePointers.get(existingIdx);
                         existing.x = x;
                         existing.y = y;
-                        long eventTime = Math.max(capturedEventTime, currentTouchDownTime);
+                        long eventTime = Math.max(capturedEventTime, lastTouchEventTime);
+                        lastTouchEventTime = eventTime;
                         dispatchMultiPointerEvent(MotionEvent.ACTION_MOVE, currentTouchDownTime, eventTime);
                         return;
                     }
                     boolean isFirst = activePointers.isEmpty();
                     if (isFirst) {
                         currentTouchDownTime = capturedEventTime;
-                        if (!webView.hasFocus()) {
-                            webView.requestFocus();
-                        }
+                        lastTouchEventTime = capturedEventTime;
+                        webView.requestFocus();
                     }
                     int slot = allocatePointerSlot();
                     activePointers.add(new TouchPointer(pointerId, slot, x, y));
@@ -527,7 +533,8 @@ public class NfsWebview {
                             ? MotionEvent.ACTION_DOWN
                             : (MotionEvent.ACTION_POINTER_DOWN
                                     | ((activePointers.size() - 1) << MotionEvent.ACTION_POINTER_INDEX_SHIFT));
-                    long eventTime = Math.max(capturedEventTime, currentTouchDownTime);
+                    long eventTime = Math.max(capturedEventTime, lastTouchEventTime);
+                    lastTouchEventTime = eventTime;
                     dispatchMultiPointerEvent(action, currentTouchDownTime, eventTime);
                 } else if (phase == TOUCH_PHASE_MOVE) {
                     int idx = findPointerIndex(pointerId);
@@ -537,7 +544,10 @@ public class NfsWebview {
                     TouchPointer pointer = activePointers.get(idx);
                     pointer.x = x;
                     pointer.y = y;
-                    long eventTime = Math.max(capturedEventTime, currentTouchDownTime);
+                    long eventTime = capturedEventTime > lastTouchEventTime
+                            ? capturedEventTime
+                            : lastTouchEventTime + 1;
+                    lastTouchEventTime = eventTime;
                     dispatchMultiPointerEvent(MotionEvent.ACTION_MOVE, currentTouchDownTime, eventTime);
                 } else if (phase == TOUCH_PHASE_UP) {
                     int idx = findPointerIndex(pointerId);
@@ -547,7 +557,10 @@ public class NfsWebview {
                     TouchPointer pointer = activePointers.get(idx);
                     pointer.x = x;
                     pointer.y = y;
-                    long eventTime = Math.max(capturedEventTime, currentTouchDownTime);
+                    long eventTime = capturedEventTime > lastTouchEventTime
+                            ? capturedEventTime
+                            : lastTouchEventTime + 1;
+                    lastTouchEventTime = eventTime;
                     if (activePointers.size() == 1) {
                         dispatchMultiPointerEvent(MotionEvent.ACTION_UP, currentTouchDownTime, eventTime);
                         activePointers.clear();
@@ -568,7 +581,8 @@ public class NfsWebview {
                         activePointers.get(idx).x = x;
                         activePointers.get(idx).y = y;
                     }
-                    long eventTime = Math.max(capturedEventTime, currentTouchDownTime);
+                    long eventTime = Math.max(capturedEventTime, lastTouchEventTime);
+                    lastTouchEventTime = eventTime;
                     dispatchMultiPointerEvent(MotionEvent.ACTION_CANCEL, currentTouchDownTime, eventTime);
                     activePointers.clear();
                     usedPointerSlots.clear();
@@ -675,9 +689,6 @@ public class NfsWebview {
         mainActivity.runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                if (presentation != null && presentation.getWindow() != null) {
-                    presentation.getWindow().setLayout(width, height);
-                }
                 if (webView != null) {
                     webView.setLayoutParams(new FrameLayout.LayoutParams(width, height));
                     webView.requestLayout();

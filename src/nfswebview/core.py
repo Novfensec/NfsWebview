@@ -50,6 +50,8 @@ class NfsWebviewWidget(Widget):
         self.native_webview = None
         self._gl_attached = False
         self._active_touches = {}
+        self._pending_moves = {}
+        self._move_trigger = Clock.create_trigger(self._flush_pending_moves, -1)
 
         init_w = max(1, int(round(self.width)))
         init_h = max(1, int(round(self.height)))
@@ -90,9 +92,8 @@ class NfsWebviewWidget(Widget):
     @run_on_ui_thread
     def create_java_webview(self):
         context = PythonActivity.mActivity
-        self.native_webview = NativeWebView(
-            context, self._native_width, self._native_height
-        )
+        init_w, init_h = self._native_width, self._native_height
+        self.native_webview = NativeWebView(context, init_w, init_h)
         self._java_frame_listener = FrameReadyCallback(self.update_gl_surface)
         self.native_webview.setOnFrameReadyListener(self._java_frame_listener)
         self._java_progress_listener = ProgressCallback(self._dispatch_progress)
@@ -127,6 +128,8 @@ class NfsWebviewWidget(Widget):
         self.native_webview.setOnPermissionRequestedListener(
             self._java_permission_listener
         )
+        if self._native_width != init_w or self._native_height != init_h:
+            self.native_webview.resize(self._native_width, self._native_height)
         self.native_webview.loadUrl(self.url)
 
     def update_gl_surface(self, dt=None):
@@ -138,6 +141,7 @@ class NfsWebviewWidget(Widget):
                 self.native_webview.attachGL(self.oes_texture.id)
                 self._gl_attached = True
             except Exception:
+                Clock.schedule_once(self.update_gl_surface, 0)
                 return
 
         if self.native_webview.updateTexImage():
@@ -185,6 +189,16 @@ class NfsWebviewWidget(Widget):
         ny = max(0.0, min(float(self._native_height), float(ny)))
         return nx, ny
 
+    def _flush_pending_moves(self, dt=None):
+        if not self._pending_moves:
+            return
+        pending = list(self._pending_moves.items())
+        self._pending_moves.clear()
+        if platform == "android" and self.native_webview:
+            for uid, (nx, ny) in pending:
+                self._active_touches[uid] = (nx, ny)
+                self.native_webview.injectTouchMove(int(uid), nx, ny)
+
     def on_touch_down(self, touch):
         if not self.collide_point(*touch.pos):
             return super().on_touch_down(touch)
@@ -205,6 +219,7 @@ class NfsWebviewWidget(Widget):
                     self.native_webview.injectScrollEvent(nx, ny, hscroll, vscroll)
             return True
 
+        self._flush_pending_moves()
         touch.grab(self)
         nx, ny = self._to_native_coords(touch)
         self._active_touches[touch.uid] = (nx, ny)
@@ -215,12 +230,13 @@ class NfsWebviewWidget(Widget):
     def on_touch_move(self, touch):
         if touch.grab_current is self:
             nx, ny = self._to_native_coords(touch)
-            prev = self._active_touches.get(touch.uid)
+            prev = self._pending_moves.get(
+                touch.uid, self._active_touches.get(touch.uid)
+            )
             if prev is not None and prev[0] == nx and prev[1] == ny:
                 return True
-            self._active_touches[touch.uid] = (nx, ny)
-            if platform == "android" and self.native_webview:
-                self.native_webview.injectTouchMove(int(touch.uid), nx, ny)
+            self._pending_moves[touch.uid] = (nx, ny)
+            self._move_trigger()
             return True
         return super().on_touch_move(touch)
 
@@ -228,11 +244,17 @@ class NfsWebviewWidget(Widget):
         if touch.grab_current is self:
             touch.ungrab(self)
             nx, ny = self._to_native_coords(touch)
+            pending_pos = self._pending_moves.pop(touch.uid, None)
             self._active_touches.pop(touch.uid, None)
             if platform == "android" and self.native_webview:
+                if pending_pos is not None:
+                    self.native_webview.injectTouchMove(
+                        int(touch.uid), pending_pos[0], pending_pos[1]
+                    )
                 self.native_webview.injectTouchUp(int(touch.uid), nx, ny)
             return True
         if touch.uid in self._active_touches:
+            self._pending_moves.pop(touch.uid, None)
             nx, ny = self._to_native_coords(touch)
             self._active_touches.pop(touch.uid, None)
             if platform == "android" and self.native_webview:
@@ -242,6 +264,7 @@ class NfsWebviewWidget(Widget):
     def on_touch_cancel(self, touch):
         if touch.grab_current is self:
             touch.ungrab(self)
+        self._pending_moves.pop(touch.uid, None)
         if touch.uid in self._active_touches:
             nx, ny = self._to_native_coords(touch)
             self._active_touches.pop(touch.uid, None)
