@@ -49,22 +49,14 @@ class NfsWebviewWidget(Widget):
         self.url = url
         self.native_webview = None
         self._gl_attached = False
-        self._active_touches = {}
-        self._pending_moves = {}
-        self._move_trigger = Clock.create_trigger(self._flush_pending_moves, -1)
-
-        init_w = max(1, int(round(self.width)))
-        init_h = max(1, int(round(self.height)))
-        self._native_width = init_w
-        self._native_height = init_h
 
         self.oes_texture = Texture(
-            width=init_w,
-            height=init_h,
+            width=800,
+            height=800,
             target=GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
             colorfmt="rgba",
         )
-        fbo_kwargs = {"size": (init_w, init_h)}
+        fbo_kwargs = {"size": (800, 800)}
         if platform == "android":
             fbo_kwargs["fs"] = OES_FRAGMENT_SHADER
         self.fbo = Fbo(**fbo_kwargs)
@@ -92,8 +84,7 @@ class NfsWebviewWidget(Widget):
     @run_on_ui_thread
     def create_java_webview(self):
         context = PythonActivity.mActivity
-        init_w, init_h = self._native_width, self._native_height
-        self.native_webview = NativeWebView(context, init_w, init_h)
+        self.native_webview = NativeWebView(context, int(self.width), int(self.height))
         self._java_frame_listener = FrameReadyCallback(self.update_gl_surface)
         self.native_webview.setOnFrameReadyListener(self._java_frame_listener)
         self._java_progress_listener = ProgressCallback(self._dispatch_progress)
@@ -128,8 +119,6 @@ class NfsWebviewWidget(Widget):
         self.native_webview.setOnPermissionRequestedListener(
             self._java_permission_listener
         )
-        if self._native_width != init_w or self._native_height != init_h:
-            self.native_webview.resize(self._native_width, self._native_height)
         self.native_webview.loadUrl(self.url)
 
     def update_gl_surface(self, dt=None):
@@ -150,27 +139,26 @@ class NfsWebviewWidget(Widget):
             self.canvas.ask_update()
 
     def on_size(self, instance, value):
-        w, h = int(round(value[0])), int(round(value[1]))
+        w, h = int(value[0]), int(value[1])
         if w <= 0 or h <= 0:
             return
 
-        self._native_width = w
-        self._native_height = h
-        self.fbo.size = (w, h)
-        if hasattr(self, "fbo_rect"):
-            self.fbo_rect.size = (w, h)
+        if platform == "android":
+            self.fbo.size = (w, h)
+            if hasattr(self, "fbo_rect"):
+                self.fbo_rect.size = (w, h)
 
-        if hasattr(self, "widget_rect"):
-            self.widget_rect.size = value
-            if self.fbo.texture is not None:
-                self.widget_rect.texture = self.fbo.texture
+            if hasattr(self, "widget_rect"):
+                self.widget_rect.size = value
+                if self.fbo.texture is not None:
+                    self.widget_rect.texture = self.fbo.texture
 
-        self.oes_binder.ask_update()
-        self.fbo.ask_update()
-        self.canvas.ask_update()
+            self.oes_binder.ask_update()
+            self.fbo.ask_update()
+            self.canvas.ask_update()
 
-        if platform == "android" and self.native_webview:
-            self.resize_native_view(w, h)
+            if self.native_webview:
+                self.resize_native_view(w, h)
 
     def _rebind_texture(self, dt):
         if hasattr(self, "widget_rect") and self.fbo.texture is not None:
@@ -180,98 +168,40 @@ class NfsWebviewWidget(Widget):
         if hasattr(self, "widget_rect"):
             self.widget_rect.pos = value
 
-    def _to_native_coords(self, touch):
-        w = self.width if self.width > 0 else 1.0
-        h = self.height if self.height > 0 else 1.0
-        nx = (touch.x - self.x) * (self._native_width / w)
-        ny = (self.height - (touch.y - self.y)) * (self._native_height / h)
-        nx = max(0.0, min(float(self._native_width), float(nx)))
-        ny = max(0.0, min(float(self._native_height), float(ny)))
-        return nx, ny
-
-    def _flush_pending_moves(self, dt=None):
-        if not self._pending_moves:
-            return
-        pending = list(self._pending_moves.items())
-        self._pending_moves.clear()
-        if platform == "android" and self.native_webview:
-            for uid, (nx, ny) in pending:
-                self._active_touches[uid] = (nx, ny)
-                self.native_webview.injectTouchMove(int(uid), nx, ny)
-
     def on_touch_down(self, touch):
         if not self.collide_point(*touch.pos):
             return super().on_touch_down(touch)
-
-        if getattr(touch, "is_mouse_scrolling", False):
-            if platform == "android" and self.native_webview:
-                nx, ny = self._to_native_coords(touch)
-                hscroll, vscroll = 0.0, 0.0
-                if touch.button == "scrollup":
-                    vscroll = 1.0
-                elif touch.button == "scrolldown":
-                    vscroll = -1.0
-                elif touch.button == "scrollleft":
-                    hscroll = -1.0
-                elif touch.button == "scrollright":
-                    hscroll = 1.0
-                if hscroll != 0.0 or vscroll != 0.0:
-                    self.native_webview.injectScrollEvent(nx, ny, hscroll, vscroll)
-            return True
-
-        self._flush_pending_moves()
         touch.grab(self)
-        nx, ny = self._to_native_coords(touch)
-        self._active_touches[touch.uid] = (nx, ny)
-        if platform == "android" and self.native_webview:
-            self.native_webview.injectTouchDown(int(touch.uid), nx, ny)
+        if platform == "android":
+            self.dispatch_native_touch(
+                MotionEvent.ACTION_DOWN,
+                touch.x - self.x,
+                self.height - (touch.y - self.y),
+            )
         return True
 
     def on_touch_move(self, touch):
         if touch.grab_current is self:
-            nx, ny = self._to_native_coords(touch)
-            prev = self._pending_moves.get(
-                touch.uid, self._active_touches.get(touch.uid)
-            )
-            if prev is not None and prev[0] == nx and prev[1] == ny:
-                return True
-            self._pending_moves[touch.uid] = (nx, ny)
-            self._move_trigger()
+            if platform == "android":
+                self.dispatch_native_touch(
+                    MotionEvent.ACTION_MOVE,
+                    touch.x - self.x,
+                    self.height - (touch.y - self.y),
+                )
             return True
         return super().on_touch_move(touch)
 
     def on_touch_up(self, touch):
         if touch.grab_current is self:
             touch.ungrab(self)
-            nx, ny = self._to_native_coords(touch)
-            pending_pos = self._pending_moves.pop(touch.uid, None)
-            self._active_touches.pop(touch.uid, None)
-            if platform == "android" and self.native_webview:
-                if pending_pos is not None:
-                    self.native_webview.injectTouchMove(
-                        int(touch.uid), pending_pos[0], pending_pos[1]
-                    )
-                self.native_webview.injectTouchUp(int(touch.uid), nx, ny)
+            if platform == "android":
+                self.dispatch_native_touch(
+                    MotionEvent.ACTION_UP,
+                    touch.x - self.x,
+                    self.height - (touch.y - self.y),
+                )
             return True
-        if touch.uid in self._active_touches:
-            self._pending_moves.pop(touch.uid, None)
-            nx, ny = self._to_native_coords(touch)
-            self._active_touches.pop(touch.uid, None)
-            if platform == "android" and self.native_webview:
-                self.native_webview.injectTouchCancel(int(touch.uid), nx, ny)
         return super().on_touch_up(touch)
-
-    def on_touch_cancel(self, touch):
-        if touch.grab_current is self:
-            touch.ungrab(self)
-        self._pending_moves.pop(touch.uid, None)
-        if touch.uid in self._active_touches:
-            nx, ny = self._to_native_coords(touch)
-            self._active_touches.pop(touch.uid, None)
-            if platform == "android" and self.native_webview:
-                self.native_webview.injectTouchCancel(int(touch.uid), nx, ny)
-            return True
-        return False
 
     @run_on_ui_thread
     def resize_native_view(self, w, h):
