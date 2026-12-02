@@ -7,10 +7,12 @@ import android.app.Activity;
 import android.app.Fragment;
 import android.app.FragmentManager;
 import android.app.Presentation;
+import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
+import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
@@ -84,7 +86,8 @@ public class NfsWebview {
     private VirtualDisplay virtualDisplay;
     private Presentation presentation;
     private KeyboardProxyView keyboardProxy;
-    private ValueCallback<Uri[]> filePathCallback;
+    private volatile boolean keyboardActive = false;
+    private int activeFileChooserRequestCode = -1;
 
     private View customView;
     private WebChromeClient.CustomViewCallback customViewCallback;
@@ -141,15 +144,12 @@ public class NfsWebview {
         surfaceTexture.setOnFrameAvailableListener(new SurfaceTexture.OnFrameAvailableListener() {
             @Override
             public void onFrameAvailable(SurfaceTexture st) {
-                boolean shouldNotify = false;
                 synchronized (NfsWebview.this) {
-                    if (!isUpdated) {
-                        isUpdated = true;
-                        shouldNotify = true;
-                    }
+                    isUpdated = true;
                 }
-                if (shouldNotify && frameReadyListener != null) {
-                    frameReadyListener.onFrameReady();
+                OnFrameReadyListener listener = frameReadyListener;
+                if (listener != null) {
+                    listener.onFrameReady();
                 }
             }
         });
@@ -401,9 +401,39 @@ public class NfsWebview {
             }
         }
         if (updated) {
-            surfaceTexture.updateTexImage();
+            try {
+                surfaceTexture.updateTexImage();
+            } catch (Exception e) {
+                synchronized (this) {
+                    isUpdated = true;
+                }
+                Log.w(TAG, "updateTexImage failed: " + e.getMessage());
+                return false;
+            }
         }
         return updated;
+    }
+
+    public void refreshAfterResume() {
+        if (webView != null) {
+            webView.post(new Runnable() {
+                @Override
+                public void run() {
+                    webView.onResume();
+                    webView.resumeTimers();
+                    webView.invalidate();
+                    webView.postInvalidateOnAnimation();
+                }
+            });
+        }
+        boolean pending;
+        synchronized (this) {
+            pending = isUpdated;
+        }
+        OnFrameReadyListener listener = frameReadyListener;
+        if (pending && listener != null) {
+            listener.onFrameReady();
+        }
     }
 
     public void injectTouchEvent(int action, float x, float y) {
@@ -451,6 +481,7 @@ public class NfsWebview {
 
     public void destroy() {
         clearPendingPermissions();
+        clearPendingFileChooser();
         if (presentation != null)
             presentation.dismiss();
         if (virtualDisplay != null)
@@ -531,12 +562,24 @@ public class NfsWebview {
     }
 
     public void hideKeyboardNative() {
+        keyboardActive = false;
         Activity activity = (Activity) keyboardProxy.getContext();
         activity.runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
-                imm.hideSoftInputFromWindow(keyboardProxy.getWindowToken(), 0);
+                if (imm != null && keyboardProxy.getWindowToken() != null) {
+                    imm.hideSoftInputFromWindow(keyboardProxy.getWindowToken(), 0);
+                }
+                keyboardProxy.setFocusableInTouchMode(false);
+                keyboardProxy.setFocusable(false);
+                if (keyboardProxy.hasFocus()) {
+                    keyboardProxy.clearFocus();
+                    View content = activity.findViewById(android.R.id.content);
+                    if (content != null) {
+                        content.requestFocus();
+                    }
+                }
             }
         });
     }
@@ -544,17 +587,65 @@ public class NfsWebview {
     private class KeyboardProxyView extends View {
         public KeyboardProxyView(Context context) {
             super(context);
-            setFocusable(true);
-            setFocusableInTouchMode(true);
+            setFocusable(false);
+            setFocusableInTouchMode(false);
         }
 
         @Override
         public boolean onCheckIsTextEditor() {
-            return true;
+            return keyboardActive;
+        }
+
+        @Override
+        protected void onFocusChanged(boolean gainFocus, int direction, Rect previouslyFocusedRect) {
+            super.onFocusChanged(gainFocus, direction, previouslyFocusedRect);
+            if (!gainFocus) {
+                keyboardActive = false;
+                setFocusableInTouchMode(false);
+                setFocusable(false);
+            }
+        }
+
+        @Override
+        public boolean onKeyPreIme(int keyCode, KeyEvent event) {
+            if (keyCode == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP && keyboardActive) {
+                keyboardActive = false;
+                post(new Runnable() {
+                    @Override
+                    public void run() {
+                        hideKeyboardNative();
+                    }
+                });
+            }
+            return super.onKeyPreIme(keyCode, event);
+        }
+
+        @Override
+        public boolean dispatchKeyEvent(KeyEvent event) {
+            if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                keyboardActive = false;
+                setFocusableInTouchMode(false);
+                setFocusable(false);
+                if (hasFocus()) {
+                    clearFocus();
+                }
+                Activity activity = (Activity) getContext();
+                View content = activity.findViewById(android.R.id.content);
+                if (content != null) {
+                    content.requestFocus();
+                    if (!hasFocus()) {
+                        return content.dispatchKeyEvent(event);
+                    }
+                }
+            }
+            return super.dispatchKeyEvent(event);
         }
 
         @Override
         public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+            if (!keyboardActive) {
+                return null;
+            }
             outAttrs.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI;
             outAttrs.imeOptions = EditorInfo.IME_ACTION_SEARCH;
 
@@ -663,24 +754,48 @@ public class NfsWebview {
         public void onPageFinished(WebView view, String url) {
             super.onPageFinished(view, url);
             view.evaluateJavascript(
-                    "document.addEventListener('focusin', function(e) { " +
-                            "  if(e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable) { "
-                            +
-                            "    NfsBridge.requestKeyboard(); " +
-                            "  } " +
-                            "}); " +
-                            "document.addEventListener('click', function(e) { " +
-                            "  if(e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable) { "
-                            +
-                            "    NfsBridge.requestKeyboard(); " +
-                            "  } " +
-                            "}); " +
-                            "document.addEventListener('focusout', function(e) { " +
-                            "  if(e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable) { "
-                            +
-                            "    NfsBridge.hideKeyboard(); " +
-                            "  } " +
-                            "});",
+                    "(function() {" +
+                            "  if (window.__nfsKeyboardHooksInstalled) return;" +
+                            "  window.__nfsKeyboardHooksInstalled = true;" +
+                            "  var textInputTypes = {" +
+                            "    'text': true, 'search': true, 'url': true, 'tel': true," +
+                            "    'email': true, 'password': true, 'number': true" +
+                            "  };" +
+                            "  function isTextField(el) {" +
+                            "    if (!el || el.nodeType !== 1) return false;" +
+                            "    if (el.isContentEditable) return true;" +
+                            "    var tag = (el.tagName || '').toUpperCase();" +
+                            "    if (tag === 'TEXTAREA') return !el.readOnly && !el.disabled;" +
+                            "    if (tag === 'INPUT') {" +
+                            "      if (el.readOnly || el.disabled) return false;" +
+                            "      var type = (el.type || 'text').toLowerCase();" +
+                            "      return !!textInputTypes[type];" +
+                            "    }" +
+                            "    return false;" +
+                            "  }" +
+                            "  function isFileInput(el) {" +
+                            "    return !!(el && el.nodeType === 1 && (el.tagName || '').toUpperCase() === 'INPUT' && (el.type || '').toLowerCase() === 'file');" +
+                            "  }" +
+                            "  document.addEventListener('focusin', function(e) {" +
+                            "    if (isTextField(e.target)) {" +
+                            "      NfsBridge.requestKeyboard();" +
+                            "    } else {" +
+                            "      NfsBridge.hideKeyboard();" +
+                            "    }" +
+                            "  }, true);" +
+                            "  document.addEventListener('click', function(e) {" +
+                            "    if (isTextField(e.target)) {" +
+                            "      NfsBridge.requestKeyboard();" +
+                            "    } else if (isFileInput(e.target)) {" +
+                            "      NfsBridge.hideKeyboard();" +
+                            "    }" +
+                            "  }, true);" +
+                            "  document.addEventListener('focusout', function(e) {" +
+                            "    if (isTextField(e.target)) {" +
+                            "      NfsBridge.hideKeyboard();" +
+                            "    }" +
+                            "  }, true);" +
+                            "})();",
                     null);
         }
 
@@ -875,6 +990,20 @@ public class NfsWebview {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT));
 
+            fullscreenContainer.setFocusable(true);
+            fullscreenContainer.setFocusableInTouchMode(true);
+            fullscreenContainer.requestFocus();
+            fullscreenContainer.setOnKeyListener(new View.OnKeyListener() {
+                @Override
+                public boolean onKey(View v, int keyCode, KeyEvent event) {
+                    if (keyCode == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
+                        onHideCustomView();
+                        return true;
+                    }
+                    return false;
+                }
+            });
+
             customView = view;
             customViewCallback = callback;
 
@@ -909,6 +1038,10 @@ public class NfsWebview {
             if (fullScreenListener != null) {
                 fullScreenListener.onFullScreenExit();
             }
+            View content = decorView.findViewById(android.R.id.content);
+            if (content != null) {
+                content.requestFocus();
+            }
         }
 
         @Override
@@ -941,6 +1074,63 @@ public class NfsWebview {
                     Log.e(TAG, "Failed to save favicon: " + e.getMessage());
                 }
             }
+        }
+
+        @Override
+        public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> filePathCallback,
+                FileChooserParams fileChooserParams) {
+            hideKeyboardNative();
+            clearPendingFileChooser();
+
+            if (filePathCallback == null || mainActivity == null) {
+                return false;
+            }
+
+            Intent chooserIntent;
+            try {
+                chooserIntent = fileChooserParams != null ? fileChooserParams.createIntent() : null;
+            } catch (Exception e) {
+                chooserIntent = null;
+            }
+            if (chooserIntent == null) {
+                chooserIntent = new Intent(Intent.ACTION_GET_CONTENT);
+                chooserIntent.addCategory(Intent.CATEGORY_OPENABLE);
+                chooserIntent.setType("*/*");
+            }
+            if (fileChooserParams != null && fileChooserParams.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                chooserIntent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            }
+
+            final int requestCode = allocateOsPermissionCode();
+            activeFileChooserRequestCode = requestCode;
+            pendingFileChooserCallbacks.put(requestCode, filePathCallback);
+            final Intent launchIntent = chooserIntent;
+
+            mainActivity.runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        FragmentManager fm = mainActivity.getFragmentManager();
+                        FileChooserFragment fragment = FileChooserFragment.newInstance(requestCode, launchIntent);
+                        fm.beginTransaction()
+                                .add(fragment, "NfsFileChooser_" + requestCode)
+                                .commitAllowingStateLoss();
+                    } catch (Exception e) {
+                        Log.e(TAG, "Failed to launch file chooser: " + e.getMessage());
+                        if (activeFileChooserRequestCode == requestCode) {
+                            activeFileChooserRequestCode = -1;
+                        }
+                        ValueCallback<Uri[]> cb = pendingFileChooserCallbacks.remove(requestCode);
+                        if (cb != null) {
+                            try {
+                                cb.onReceiveValue(null);
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
+                }
+            });
+            return true;
         }
     }
 
@@ -1078,11 +1268,24 @@ public class NfsWebview {
             activity.runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
-                    keyboardProxy.requestFocus();
+                    if (!pendingFileChooserCallbacks.isEmpty()) {
+                        return;
+                    }
+                    keyboardActive = true;
+                    keyboardProxy.setFocusable(true);
+                    keyboardProxy.setFocusableInTouchMode(true);
+                    boolean alreadyFocused = keyboardProxy.hasFocus();
+                    if (!alreadyFocused) {
+                        keyboardProxy.requestFocus();
+                    }
                     InputMethodManager imm = (InputMethodManager) activity
                             .getSystemService(Context.INPUT_METHOD_SERVICE);
-                    imm.restartInput(keyboardProxy);
-                    imm.showSoftInput(keyboardProxy, InputMethodManager.SHOW_IMPLICIT);
+                    if (imm != null) {
+                        if (!alreadyFocused) {
+                            imm.restartInput(keyboardProxy);
+                        }
+                        imm.showSoftInput(keyboardProxy, InputMethodManager.SHOW_IMPLICIT);
+                    }
                 }
             });
         }
@@ -1115,10 +1318,17 @@ public class NfsWebview {
         void onFrameReady();
     }
 
-    private OnFrameReadyListener frameReadyListener;
+    private volatile OnFrameReadyListener frameReadyListener;
 
     public void setOnFrameReadyListener(OnFrameReadyListener listener) {
         this.frameReadyListener = listener;
+        boolean pending;
+        synchronized (this) {
+            pending = isUpdated;
+        }
+        if (listener != null && pending) {
+            listener.onFrameReady();
+        }
     }
 
     public interface OnProgressListener {
@@ -1512,6 +1722,110 @@ public class NfsWebview {
             OsPermissionCallback cb = pendingOsPermissionCallbacks.remove(requestCode);
             if (cb != null) {
                 cb.onResult();
+            }
+        }
+
+        private void dismissSelf() {
+            try {
+                FragmentManager fm = getFragmentManager();
+                if (fm != null) {
+                    fm.beginTransaction().remove(this).commitAllowingStateLoss();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private static final Map<Integer, ValueCallback<Uri[]>> pendingFileChooserCallbacks = new ConcurrentHashMap<>();
+
+    private void clearPendingFileChooser() {
+        int code = activeFileChooserRequestCode;
+        activeFileChooserRequestCode = -1;
+        if (code != -1) {
+            ValueCallback<Uri[]> cb = pendingFileChooserCallbacks.remove(code);
+            if (cb != null) {
+                try {
+                    cb.onReceiveValue(null);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    public static class FileChooserFragment extends Fragment {
+        private static final String ARG_REQUEST_CODE = "request_code";
+        private static final String ARG_INTENT = "chooser_intent";
+        private int requestCode = -1;
+        private boolean resultDelivered = false;
+
+        public FileChooserFragment() {
+        }
+
+        static FileChooserFragment newInstance(int requestCode, Intent chooserIntent) {
+            FileChooserFragment fragment = new FileChooserFragment();
+            Bundle args = new Bundle();
+            args.putInt(ARG_REQUEST_CODE, requestCode);
+            args.putParcelable(ARG_INTENT, chooserIntent);
+            fragment.setArguments(args);
+            return fragment;
+        }
+
+        @Override
+        public void onCreate(Bundle savedInstanceState) {
+            super.onCreate(savedInstanceState);
+            if (savedInstanceState == null && getArguments() != null) {
+                requestCode = getArguments().getInt(ARG_REQUEST_CODE, -1);
+                Intent chooserIntent = getArguments().getParcelable(ARG_INTENT);
+                if (requestCode != -1 && chooserIntent != null) {
+                    try {
+                        startActivityForResult(chooserIntent, requestCode);
+                    } catch (Exception e) {
+                        deliverResult(requestCode, null);
+                        dismissSelf();
+                    }
+                } else {
+                    deliverResult(requestCode, null);
+                    dismissSelf();
+                }
+            }
+        }
+
+        @Override
+        public void onActivityResult(int reqCode, int resultCode, Intent data) {
+            super.onActivityResult(reqCode, resultCode, data);
+            Uri[] results = null;
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                ClipData clipData = data.getClipData();
+                if (clipData != null && clipData.getItemCount() > 0) {
+                    results = new Uri[clipData.getItemCount()];
+                    for (int i = 0; i < clipData.getItemCount(); i++) {
+                        results[i] = clipData.getItemAt(i).getUri();
+                    }
+                } else {
+                    results = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+                }
+            }
+            deliverResult(reqCode, results);
+            dismissSelf();
+        }
+
+        @Override
+        public void onDestroy() {
+            super.onDestroy();
+            if (!resultDelivered && requestCode != -1) {
+                deliverResult(requestCode, null);
+            }
+        }
+
+        private void deliverResult(int code, Uri[] uris) {
+            resultDelivered = true;
+            ValueCallback<Uri[]> cb = pendingFileChooserCallbacks.remove(code);
+            if (cb != null) {
+                try {
+                    cb.onReceiveValue(uris);
+                } catch (Exception ignored) {
+                }
             }
         }
 
